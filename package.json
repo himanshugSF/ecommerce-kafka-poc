@@ -1,0 +1,20 @@
+{
+  "name": "ecommerce-kafka-poc",
+  "version": "1.0.0",
+  "description": "E-commerce microservices POC — Node.js + Kafka (Saga pattern)",
+  "scripts": {
+    "kafka:up": "docker-compose up -d",
+    "kafka:down": "docker-compose down -v",
+    "setup": "node setup/create-topics.js",
+    "register:connectors": "node setup/register-connectors.js",
+    "start:order": "KAFKAJS_NO_PARTITIONER_WARNING=1 node services/order-service/index.js",
+    "start:inventory": "KAFKAJS_NO_PARTITIONER_WARNING=1 node services/inventory-service/index.js",
+    "start:payment": "KAFKAJS_NO_PARTITIONER_WARNING=1 node services/payment-service/index.js",
+    "start:notification": "node services/notification-service/index.js",
+    "start": "npm run setup && concurrently --names \"ORDER,INVENTORY,PAYMENT,NOTIFY\" --prefix-colors \"blue,green,yellow,magenta\" \"npm run start:order\" \"npm run start:inventory\" \"npm run start:payment\" \"npm run start:notification\""
+  },
+  "dependencies": {
+    "concurrently": "^8.2.2",
+    "kafkajs": "^2.2.4"
+  }
+}

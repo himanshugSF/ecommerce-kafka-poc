@@ -1,0 +1,112 @@
+version: '3.8'  # Compose file format version — 3.8 supports the healthcheck/depends_on condition syntax used below
+
+# KRaft mode — no Zookeeper (Confluent Platform 7.6+ built-in)
+services:  # Top-level key listing every container this project runs
+  kafka:  # The message broker — all inter-service communication (order/inventory/payment/notification) flows through here
+    image: confluentinc/cp-kafka:latest  # Confluent's Kafka distribution, supports KRaft mode so no separate Zookeeper container is needed
+    container_name: kafka  # Fixed name so other services and host tooling can reference "kafka" predictably instead of a generated name
+    ports:
+      - "9092:9092"   # host access (Node.js services)
+      - "29092:29092" # Docker-internal access (kafka-ui, kafka-connect)
+    environment:
+      # KRaft identity
+      CLUSTER_ID: 'IOlEIKZqQ7ev9uCrT2QWYA'  # Unique cluster ID required by KRaft (replaces Zookeeper's role of storing cluster metadata) — must stay constant across restarts of the same cluster
+      KAFKA_NODE_ID: 1  # This broker's ID within the cluster; required by KRaft even for a single-node setup
+      KAFKA_PROCESS_ROLES: 'broker,controller'  # This single node acts as both the data broker and the KRaft controller (metadata quorum), since there's no separate controller node in this POC
+
+      # Listeners:
+      #   PLAINTEXT    → host machine (Node.js via localhost:9092)
+      #   INTERNAL     → Docker network (kafka-ui, kafka-connect via kafka:29092)
+      #   CONTROLLER   → KRaft controller traffic (never exposed)
+      KAFKA_LISTENERS: 'PLAINTEXT://0.0.0.0:9092,INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:9093'  # Binds three listener sockets inside the container so both host and Docker-network clients can connect, plus the KRaft controller port
+      KAFKA_ADVERTISED_LISTENERS: 'PLAINTEXT://localhost:9092,INTERNAL://kafka:29092'  # The addresses Kafka tells clients to actually connect to after the initial handshake — must resolve correctly from each caller's network context (host vs. Docker network)
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: 'CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT,INTERNAL:PLAINTEXT'  # Declares no TLS/SASL on any listener — plaintext only, acceptable for a local POC but not production
+      KAFKA_INTER_BROKER_LISTENER_NAME: 'INTERNAL'  # Tells Kafka which listener brokers should use to talk to each other (irrelevant with 1 broker, but required config)
+      KAFKA_CONTROLLER_LISTENER_NAMES: 'CONTROLLER'  # Tells Kafka which listener carries KRaft controller/quorum traffic
+      KAFKA_CONTROLLER_QUORUM_VOTERS: '1@kafka:9093'  # The KRaft controller quorum membership list (node-id@host:port) — with one node, this node votes for itself
+
+      # Single-node defaults
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1  # Kafka's internal consumer-offsets topic normally defaults to replication factor 3; forced to 1 because there's only one broker to replicate to
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1  # Same reasoning for the internal transactional state topic — a 3x default would fail to satisfy on a single broker
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1  # Minimum in-sync replicas for that transaction log; must be ≤ the replication factor above, so it's also lowered to 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: 'true'  # Lets services create topics implicitly by producing/consuming to them, avoiding the need for a separate topic-creation step for this POC
+    healthcheck:
+      test: ["CMD", "kafka-broker-api-versions", "--bootstrap-server", "localhost:9092"]  # Confirms the broker is actually accepting client connections, not just that the process is running
+      interval: 5s  # How often to re-check health
+      timeout: 10s  # How long a single check attempt is allowed to run before being considered failed
+      retries: 15  # How many consecutive failures before Docker marks the container unhealthy — generous here to tolerate slow broker startup
+
+  postgres:  # The durable datastore — Kafka Connect sinks every topic's events here for querying/inspection
+    image: postgres:16-alpine  # Official lightweight Postgres image
+    container_name: postgres  # Fixed name; referenced as the JDBC host ("postgres:5432") in every connector config under setup/connectors/
+    ports:
+      - "5432:5432"  # Exposes Postgres to the host machine for local inspection with any SQL client
+    environment:
+      POSTGRES_DB: ecommerce  # Database created on first boot; matches the DB name used in every connector's connection.url
+      POSTGRES_USER: postgres  # Superuser credentials for this POC (fine locally, would need real secrets management for prod)
+      POSTGRES_PASSWORD: postgres  # See above — matches the password used in connector configs
+    volumes:
+      - postgres-data:/var/lib/postgresql/data  # Named volume so table data survives container restarts (but is wiped by `npm run kafka:down`, which runs `docker-compose down -v`)
+      - ./setup/init-db.sql:/docker-entrypoint-initdb.d/init-db.sql  # Bind-mounts the schema script into Postgres's official auto-init directory; runs once, only when the data directory is empty, to pre-create the sink tables
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d ecommerce"]  # Confirms Postgres is ready to accept connections to the ecommerce DB specifically
+      interval: 5s  # How often to re-check health
+      timeout: 5s  # How long a single check attempt is allowed to run
+      retries: 10  # How many consecutive failures before being marked unhealthy
+
+  kafka-connect:  # Bridges Kafka topics to Postgres tables via JDBC Sink connectors — the only component that writes to the database
+    image: confluentinc/cp-kafka-connect:7.6.0  # Confluent's Kafka Connect distribution; pinned version (unlike kafka's `latest`) for reproducible plugin compatibility
+    container_name: kafka-connect  # Fixed name; used as the REST API host in npm run register:connectors and referenced by kafka-ui below
+    depends_on:
+      kafka:
+        condition: service_healthy  # Waits for Kafka's healthcheck to pass before starting, since Connect needs a live broker to store its config/offset/status topics
+      postgres:
+        condition: service_healthy  # Waits for Postgres to be ready so registered sink connectors don't fail their first write attempts against a DB that isn't up yet
+    ports:
+      - "8083:8083"  # Exposes Connect's REST API to the host, used by setup/register-connectors.js and for manual inspection at localhost:8083/connectors
+    environment:
+      CONNECT_BOOTSTRAP_SERVERS: kafka:29092  # Which Kafka listener Connect uses to read source topics and write its own internal topics — the Docker-internal listener, not the host one
+      CONNECT_REST_ADVERTISED_HOST_NAME: kafka-connect  # The hostname Connect advertises for its REST API in a multi-worker cluster; required config even for a single worker
+      CONNECT_REST_PORT: 8083  # Port the REST API listens on inside the container
+      CONNECT_GROUP_ID: ecommerce-connect-group  # Consumer group ID identifying this Connect cluster; isolates its internal topics/offsets from any other Connect deployment on the same Kafka cluster
+
+      # Internal Kafka Connect bookkeeping topics
+      CONNECT_CONFIG_STORAGE_TOPIC: _connect-configs  # Kafka topic Connect uses to durably store each connector's configuration
+      CONNECT_OFFSET_STORAGE_TOPIC: _connect-offsets  # Kafka topic Connect uses to track how far each connector has consumed its source topic, enabling resume after restart
+      CONNECT_STATUS_STORAGE_TOPIC: _connect-status  # Kafka topic Connect uses to store running status of connectors/tasks, surfaced via the REST API
+      CONNECT_CONFIG_STORAGE_REPLICATION_FACTOR: 1  # Lowered from Connect's default of 3 because there's only one Kafka broker in this POC
+      CONNECT_OFFSET_STORAGE_REPLICATION_FACTOR: 1  # Same reasoning — single broker can't satisfy a 3x replication default
+      CONNECT_STATUS_STORAGE_REPLICATION_FACTOR: 1  # Same reasoning for the status topic
+
+      # Worker-level converter defaults (overridden per connector)
+      CONNECT_KEY_CONVERTER: org.apache.kafka.connect.storage.StringConverter  # Default converter for message keys across all connectors — keys here are plain order IDs, not JSON
+      CONNECT_VALUE_CONVERTER: org.apache.kafka.connect.json.JsonConverter  # Default converter for message values — expects JSON rather than Avro/Protobuf, since this project has no schema registry
+      CONNECT_VALUE_CONVERTER_SCHEMAS_ENABLE: "true"  # Tells JsonConverter to expect the {schema, payload} envelope (built by shared/schema.js) rather than bare JSON, so Connect can infer column types
+
+      CONNECT_PLUGIN_PATH: /usr/share/java,/usr/share/confluent-hub-components  # Directories Connect scans for connector plugin JARs, including the JDBC Sink plugin installed by the command below
+    # Downloads the JDBC connector plugin on first start (requires internet, ~2-3 min)
+    command:
+      - bash  # Overrides the image's default entrypoint args to run a custom shell script instead of starting Connect directly
+      - -c  # Run the following string as a shell command
+      - |
+        confluent-hub install --no-prompt confluentinc/kafka-connect-jdbc:10.7.4
+        # Installs the JDBC Sink/Source connector plugin (not bundled in the base image) into CONNECT_PLUGIN_PATH; --no-prompt skips interactive confirmation since this runs unattended
+        /etc/confluent/docker/run
+        # Hands off to the image's normal startup script, which actually launches the Kafka Connect worker process after the plugin install completes
+
+  kafka-ui:  # Web dashboard for browsing topics, messages, consumer groups, and connector status — used for debugging/inspection, not required by the app's runtime logic
+    image: provectuslabs/kafka-ui:latest  # Third-party open-source Kafka UI
+    container_name: kafka-ui  # Fixed name for reference/logs
+    depends_on:
+      kafka:
+        condition: service_healthy  # Waits for Kafka to be ready before starting, since the UI needs a live broker to connect to on launch
+    ports:
+      - "8080:8080"  # Exposes the web UI to the host at localhost:8080
+    environment:
+      KAFKA_CLUSTERS_0_NAME: local  # Display name for this cluster in the UI
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092  # How kafka-ui connects to the broker — via the Docker-internal listener, same as kafka-connect
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_NAME: local-connect  # Display name for the Kafka Connect integration panel in the UI
+      KAFKA_CLUSTERS_0_KAFKACONNECT_0_ADDRESS: http://kafka-connect:8083  # Lets kafka-ui query Connect's REST API to show connector/task status alongside topic data
+
+volumes:  # Top-level declaration required for any named (non-anonymous) volume referenced above
+  postgres-data:  # Persists Postgres's data directory across container restarts; note Kafka itself has no named volume here, so its topic data lives in an anonymous volume tied to the image's own VOLUME declaration
